@@ -23,7 +23,7 @@ mod update;
 mod views;
 mod win;
 
-use smooth_platform::{taskbar, util};
+use smooth_platform::{signin, taskbar, util};
 use std::time::{Duration, Instant};
 use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
 use windows::Win32::UI::HiDpi::*;
@@ -31,6 +31,7 @@ use windows::Win32::UI::HiDpi::*;
 const HELP: &str = "smooth [option]
   (nothing)     start, or open the settings of the running copy
   --try         start beside the Windows taskbar: nothing is hidden, no keys are taken
+  --shell       start in place of Explorer: this is for Windows, at sign-in
   --quit        end the running copy
   --restore     bring the Windows taskbar back
   --install     copy to your programs, with a shortcut
@@ -57,7 +58,7 @@ fn main() {
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     smooth_core::i18n::set_language(util::system_look().language);
     match first {
-        "" | "--try" => run(first == "--try"),
+        "" | "--try" | "--shell" => run(first),
         "--render" => {
             if let Err(e) = render::run(&args[1..]) {
                 eprintln!("{e}");
@@ -86,7 +87,8 @@ fn main() {
     }
 }
 
-fn run(trial: bool) {
+fn run(first: &str) {
+    let trial = first == "--try";
     let since = Instant::now();
     while !guard::alone() {
         // The other copy may be about to end. Then this one takes its place.
@@ -102,6 +104,9 @@ fn run(trial: bool) {
     if !trial {
         // A copy that did not end properly may have left the taskbar hidden.
         taskbar::give_back(PATIENCE);
+        if first == "--shell" {
+            signin::start();
+        }
         guard::start();
         guard::start_desktop();
     }
