@@ -259,6 +259,12 @@ pub fn edit(path: &str) -> bool {
 }
 /// Show a file selected in its folder.
 pub fn reveal(path: &str) {
+    if crate::alone::alone() {
+        // It would be the whole shell that starts, not a window.
+        let dir = std::path::Path::new(path).parent().map(|p| p.to_string_lossy().into_owned());
+        run(&dir.unwrap_or_default(), "", false);
+        return;
+    }
     run("explorer.exe", &format!("/select,\"{path}\""), false);
 }
 

@@ -48,7 +48,7 @@ pub fn current(x: i32, y: i32) -> Picture {
             Ok(Picture::Colour(c as u8, (c >> 8) as u8, (c >> 16) as u8))
         }
     };
-    read().unwrap_or(Picture::Colour(20, 22, 30))
+    read().unwrap_or_else(|_| crate::alone::wallpaper())
 }
 
 /// The desktop at `w`×`h`, cropped the way Windows fills the screen.
@@ -79,7 +79,7 @@ fn crop(i: &Pixels, w: u32, h: u32) -> Pixels {
 }
 
 pub fn set(path: &str) -> bool {
-    unsafe { desktop().and_then(|d| d.SetWallpaper(PCWSTR::null(), &HSTRING::from(path))).is_ok() }
+    unsafe { desktop().and_then(|d| d.SetWallpaper(PCWSTR::null(), &HSTRING::from(path))).is_ok() || crate::alone::set_wallpaper(path) }
 }
 
 /// Pictures to choose from: next to the current one, in Pictures\Wallpapers, and the ones that come with Windows.

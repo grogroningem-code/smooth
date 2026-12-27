@@ -293,22 +293,12 @@ impl Machine {
             }
             if self.hidden {
                 self.win_at = now;
-                let alone = !self.alt && !self.down[VK_LCONTROL.0 as usize] && !self.down[VK_RCONTROL.0 as usize];
-                if alone && native(v, self.shift) {
-                    return Verdict { swallow: true, mask: false, key: (down && !was).then_some(Key::Native(vk, self.shift)) };
-                }
+            }
+            if !self.alt && !ctrl && crate::alone::native(v, self.shift, self.hidden) {
+                return Verdict { swallow: true, mask: down && !was && !self.hidden, key: (down && !was).then_some(Key::Native(vk, self.shift)) };
             }
         }
         out
-    }
-}
-
-/// The shortcuts of Windows that the shell can carry out by itself.
-fn native(v: VIRTUAL_KEY, shift: bool) -> bool {
-    if shift {
-        v == VK_S
-    } else {
-        matches!(v, VK_D | VK_E | VK_G | VK_I | VK_L | VK_M | VK_P | VK_R | VK_UP | VK_DOWN)
     }
 }
 
@@ -345,6 +335,9 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
             if k.dwExtraInfo != OURS {
                 let down = matches!(w.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
                 let injected = k.flags.contains(LLKHF_INJECTED);
+                if down && matches!(VIRTUAL_KEY(k.vkCode as u16), VK_LWIN | VK_RWIN) {
+                    crate::alone::look();
+                }
                 let on = On {
                     win_only: WIN_ONLY.load(Relaxed),
                     win: WIN.load(Relaxed),

@@ -2,7 +2,9 @@
 //!
 //! Before anything is hidden the original state is written to a file. As long as that file
 //! exists the taskbar is ours to restore: on exit, by the guard process, or on the next start.
+use crate::alone;
 use crate::util::data_dir;
+use std::cell::Cell;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
@@ -48,19 +50,22 @@ fn command(bar: HWND, id: usize) -> bool {
 }
 /// Hide all windows, or bring back those that were hidden. Explorer keeps track of them.
 pub fn toggle_desktop() -> bool {
-    explorer_bars().first().is_some_and(|b| command(*b, SHOW_DESKTOP))
+    let Some(bar) = explorer_bars().first().copied() else {
+        crate::util::thread("desktop", alone::toggle_desktop);
+        return true;
+    };
+    command(bar, SHOW_DESKTOP)
 }
 /// Open the window that runs a command, and bring it to the front. Waits for it, so not for the interface.
 pub fn run_dialog() -> bool {
-    let Some(bar) = explorer_bars().first().copied() else { return false };
-    let mut explorer = 0;
-    unsafe { GetWindowThreadProcessId(bar, Some(&mut explorer)) };
+    let bar = explorer_bars().first().copied();
+    let owner = bar.map_or(unsafe { GetCurrentProcessId() }, crate::wins::pid);
     let dialogs = || {
         let (mut out, mut after) = (vec![], None);
         while let Ok(h) = unsafe { FindWindowExW(None, after, w!("#32770"), None) } {
             let mut pid = 0;
             unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
-            if pid == explorer && unsafe { IsWindowVisible(h) }.as_bool() {
+            if pid == owner && unsafe { IsWindowVisible(h) }.as_bool() {
                 out.push(h);
             }
             after = Some(h);
@@ -68,12 +73,15 @@ pub fn run_dialog() -> bool {
         out
     };
     let before = dialogs();
-    if !command(bar, RUN) {
+    if !bar.map_or_else(alone::run_window, |b| command(b, RUN)) {
         return false;
     }
     for _ in 0..50 {
         std::thread::sleep(Duration::from_millis(20));
         if let Some(h) = dialogs().into_iter().find(|h| !before.contains(h)) {
+            if bar.is_none() {
+                alone::place_run_window(h);
+            }
             crate::util::foreground(h);
             return true;
         }
@@ -251,6 +259,8 @@ pub fn work_area(monitor: isize) -> Option<(i32, i32, i32, i32)> {
 /// Reserves a strip along the screen edge, so maximised windows do not go under the bar.
 pub struct Strip {
     hwnd: isize,
+    /// All of the screen, for when it is given back.
+    screen: Cell<RECT>,
 }
 impl Strip {
     pub fn new(hwnd: isize, message: u32) -> Strip {
@@ -259,13 +269,18 @@ impl Strip {
             d.uCallbackMessage = message;
             unsafe { SHAppBarMessage(ABM_NEW, &mut d) };
         });
-        Strip { hwnd }
+        Strip { hwnd, screen: Cell::default() }
     }
     pub fn set(&self, m: &crate::util::Monitor, top: bool, height: i32) {
         let rc = strip_rect(m, top, height);
         let edge = if top { ABE_TOP } else { ABE_BOTTOM };
         let hwnd = self.hwnd;
+        let screen = strip_rect(m, true, m.h);
+        self.screen.set(screen);
         ask(move || {
+            if alone::alone() {
+                return alone::keep_to(if top { RECT { top: rc.bottom, ..screen } } else { RECT { bottom: rc.top, ..screen } });
+            }
             let mut d = data(crate::util::hwnd(hwnd));
             d.uEdge = edge;
             d.rc = rc;
@@ -276,8 +291,11 @@ impl Strip {
 }
 impl Drop for Strip {
     fn drop(&mut self) {
-        let h = self.hwnd;
+        let (h, screen) = (self.hwnd, self.screen.get());
         ask(move || {
+            if alone::alone() && screen != RECT::default() {
+                return alone::keep_to(screen);
+            }
             unsafe { SHAppBarMessage(ABM_REMOVE, &mut data(crate::util::hwnd(h))) };
         });
     }

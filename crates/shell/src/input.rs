@@ -13,7 +13,7 @@ use smooth_core::edit::{Move, TextBox};
 use smooth_core::i18n::tr;
 use smooth_core::layout::{drop_index, move_item};
 use smooth_core::{rect, Rect};
-use smooth_platform::{audio, clipboard, keys, taskbar, util, wins};
+use smooth_platform::{audio, clipboard, keys, util, wins};
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -1097,30 +1097,6 @@ impl App {
                 }
             }
         }
-    }
-    /// What Windows does with Win and a letter. Only asked for when Windows did not get to see the keys.
-    fn native(&mut self, k: VIRTUAL_KEY, shift: bool) {
-        let program = match k {
-            VK_L => return util::session::lock(),
-            VK_UP | VK_DOWN => return wins::resize(wins::foreground(), k == VK_UP),
-            VK_S if shift => "ms-screenclip:",
-            VK_G => "ms-gamebar:",
-            VK_I => "ms-settings:",
-            VK_P => "DisplaySwitch.exe",
-            VK_E => "explorer.exe",
-            VK_R => {
-                self.close(false);
-                return util::thread("run", || {
-                    taskbar::run_dialog();
-                });
-            }
-            VK_D | VK_M => return self.show_desktop(),
-            _ => return,
-        };
-        self.close(false);
-        util::thread("open", move || {
-            util::run(program, "", false);
-        });
     }
     fn choose(&mut self, by: isize) {
         let n = self.st.switch.len();
