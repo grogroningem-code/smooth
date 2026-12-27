@@ -790,17 +790,7 @@ impl App {
                     self.refresh_power();
                 }
             }
-            Ev::Explorer => {
-                // A new taskbar knows nothing about the old one, nor about our strips.
-                if !self.run.trial {
-                    taskbar::cover_again();
-                }
-                for s in &mut self.screens {
-                    s.forget_strip();
-                }
-                self.reserve();
-                self.after(Tick::Cover, 1500);
-            }
+            Ev::Explorer => self.explorer_started(),
             Ev::Strip => {
                 for s in &mut self.screens {
                     s.check_strip(&self.st);
@@ -1344,7 +1334,7 @@ impl App {
         self.reserve();
     }
     /// Keep maximised windows off the bar, or keep an eye on whether they reach it.
-    fn reserve(&mut self) {
+    pub fn reserve(&mut self) {
         let c = &self.st.cfg;
         wins::FOLLOW.store(c.bar.hide == Hide::Covered, Relaxed);
         let on = c.bar.reserve_space && c.bar.hide == Hide::Never && c.general.replace_taskbar && !self.run.trial;

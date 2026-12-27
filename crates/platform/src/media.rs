@@ -1,13 +1,17 @@
 //! What is playing, from whichever app plays it.
 use crate::image::{self, Pixels};
 use crate::Post;
-use std::sync::mpsc::{channel, Sender};
+use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows::core::*;
 use windows::Foundation::TypedEventHandler;
 use windows::Media::Control::*;
 use windows::Storage::Streams::*;
+use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_LOCAL_SERVER};
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
+use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE};
 
 type Session = GlobalSystemMediaTransportControlsSession;
 type Manager = GlobalSystemMediaTransportControlsSessionManager;
@@ -54,6 +58,8 @@ impl PartialEq for Track {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Cmd {
+    /// Explorer has started or ended, and the list of what is playing with it.
+    Explorer,
     /// Sessions came or went; look again.
     Sessions,
     /// Something about the current one changed.
@@ -223,33 +229,94 @@ fn read(s: &Session, song: &(String, String, Option<Arc<Pixels>>), sources: usiz
     })
 }
 
+/// On Windows 10 it is Explorer that keeps the list of what is playing, and without it no program gets an answer.
+/// When nobody keeps it, this program does from then on, with the same part of Windows.
+fn keep_list() -> bool {
+    const LIST: GUID = GUID::from_u128(0xBCBB9860_C012_4AD7_A938_6E337AE6ABA5);
+    unsafe {
+        if CoCreateInstance::<_, IUnknown>(&LIST, None, CLSCTX_LOCAL_SERVER).is_ok() {
+            return false;
+        }
+        let Ok(dll) = LoadLibraryExW(w!("NPSM.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) else { return false };
+        // Not documented. That it takes nothing and returns an HRESULT was read in version 10.0.19041.7811. It also tells the
+        // players to come over. Its counterpart, Unregister..., leaves them with nobody even if another program keeps a list by then.
+        GetProcAddress(dll, s!("RegisterNowPlayingSessionManagerFactory")).is_some_and(|register| HRESULT(register() as i32).is_ok())
+    }
+}
+
+/// Say so when this Explorer has ended, and Windows has had the time to start another.
+fn await_end(explorer: u32, tx: &Sender<Cmd>) {
+    let tx = tx.clone();
+    crate::util::thread("media-explorer", move || {
+        unsafe {
+            // It may have ended already.
+            if let Ok(p) = OpenProcess(PROCESS_SYNCHRONIZE, false, explorer) {
+                WaitForSingleObject(p, INFINITE);
+                let _ = CloseHandle(p);
+            }
+        }
+        std::thread::sleep(Duration::from_secs(3));
+        let _ = tx.send(Cmd::Explorer);
+    });
+}
+
+/// Ask Windows for the list, and hear of every change in it.
+fn list(tx: &Sender<Cmd>) -> Result<Manager> {
+    let m = Manager::RequestAsync()?.join()?;
+    let send = tx.clone();
+    let _ = m.CurrentSessionChanged(&TypedEventHandler::new(move |_, _| {
+        let _ = send.send(Cmd::Sessions);
+        Ok(())
+    }));
+    let send = tx.clone();
+    let _ = m.SessionsChanged(&TypedEventHandler::new(move |_, _| {
+        let _ = send.send(Cmd::Sessions);
+        Ok(())
+    }));
+    Ok(m)
+}
+
 pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Sender<Cmd> {
     let (tx, rx) = channel();
     let own = tx.clone();
     crate::util::thread("media", move || {
-        let Ok(m) = Manager::RequestAsync().and_then(|a| a.join()) else { return };
-        let send = own.clone();
-        let _ = m.CurrentSessionChanged(&TypedEventHandler::new(move |_, _| {
-            let _ = send.send(Cmd::Sessions);
-            Ok(())
-        }));
-        let send = own.clone();
-        let _ = m.SessionsChanged(&TypedEventHandler::new(move |_, _| {
-            let _ = send.send(Cmd::Sessions);
-            Ok(())
-        }));
+        let mut m: Option<Manager> = None;
+        // Whether the list is kept here, which Explorer is being watched, and how often there was no answer.
+        let (mut keeping, mut watched, mut failed) = (false, 0, 0);
         let mut watch: Option<Watch> = None;
         let mut picked: Option<String> = None;
         let mut song = (String::new(), String::new(), None);
         let mut last: Option<Track> = None;
-        let mut cmd = Cmd::Sessions;
+        let mut cmd = Cmd::Explorer;
         let mut transports = Vec::new();
         let mut players = Vec::new();
         let mut sequence = 0;
         let mut all: Vec<Session> = vec![];
         loop {
+            if cmd == Cmd::Explorer {
+                if let Some(h) = crate::taskbar::explorer_bars().first() {
+                    let pid = crate::wins::pid(*h);
+                    if watched != pid {
+                        watched = pid;
+                        await_end(pid, &own);
+                    }
+                } else {
+                    watched = 0;
+                    if !keeping && keep_list() {
+                        keeping = true;
+                        // It was the list of the Explorer that has ended.
+                        m = None;
+                    }
+                }
+                // The players stay with the one who had the list first, also when Explorer comes back.
+                if !keeping || m.is_none() {
+                    m = list(&own).ok();
+                    failed = if m.is_some() { 0 } else { failed + 1 };
+                }
+                cmd = Cmd::Sessions;
+            }
             if cmd == Cmd::Sessions {
-                all = m.GetSessions().map(|v| v.into_iter().collect()).unwrap_or_default();
+                all = m.as_ref().and_then(|m| m.GetSessions().ok()).map(|v| v.into_iter().collect()).unwrap_or_default();
                 // A stale preview click must never control a replacement session.
                 transports = all
                     .iter()
@@ -277,7 +344,7 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
                 picked = Some(name(&all[(at + 1) % all.len()]));
             }
             if matches!(cmd, Cmd::Sessions | Cmd::Other) || watch.is_none() {
-                let chosen = picked.as_ref().and_then(|p| all.iter().find(|s| name(s) == *p).cloned()).or_else(|| m.GetCurrentSession().ok());
+                let chosen = picked.as_ref().and_then(|p| all.iter().find(|s| name(s) == *p).cloned()).or_else(|| m.as_ref()?.GetCurrentSession().ok());
                 let same = matches!((&watch, &chosen), (Some(w), Some(c)) if w.session == *c);
                 if !same {
                     watch = chosen.and_then(|c| Watch::new(c, &own).ok());
@@ -313,9 +380,19 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
                 last = now.clone();
                 post(now);
             }
-            cmd = match rx.recv() {
-                Ok(c) => c,
-                Err(_) => break,
+            // Explorer may need a moment before it answers, but there is no use in asking forever.
+            cmd = if (1..=5).contains(&failed) {
+                match rx.recv_timeout(Duration::from_secs(2)) {
+                    Ok(c) => c,
+                    Err(RecvTimeoutError::Timeout) => Cmd::Explorer,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            } else {
+                failed = 0;
+                match rx.recv() {
+                    Ok(c) => c,
+                    Err(_) => break,
+                }
             };
             // Players announce every change several times over.
             while cmd == Cmd::Changed {
