@@ -1,3 +1,17 @@
+> [!NOTE]
+> **This is a fork of [fursonek/smooth](https://github.com/fursonek/smooth) 0.6.0 for Windows 10**, changed in December 2026. It is not
+> made or supported by the authors of Smooth: please report problems with it here, not there. What is different:
+>
+> - **Windows 10:** the memory icon is one that exists there. Used daily on Windows 10 LTSC 2021 (build 19044), on one computer.
+> - **It works without Explorer:** Win+D, E, M and R, the room for the bar, the wallpaper and the music player no longer need it.
+> - **The desktop** is a program of its own, [smooth-desk](https://github.com/grogroningem-code/smooth-desk). Put `smooth-desk.exe`
+>   next to `smooth.exe`, and Smooth starts it. It shows wallpaper and icons whenever Explorer is not running.
+> - **`smooth.exe --shell`** takes the place of Explorer at sign-in, start-up programs included. New, and
+>   [not yet seen through a real sign-in](#instead-of-explorer).
+> - **No look for updates** by default. Leave it off: *Update now* would bring the original program.
+>
+> There are no downloads here. Build it with `cargo build --release --locked -p smooth-shell`. All that follows is the original text.
+
 <p align="center"><img src="docs/images/banner.webp" width="100%" alt="The bar over three wallpapers: its glass takes their colours while the pill shows music, a message and the volume"></p>
 <h1 align="center">Smooth</h1>
 <p align="center">A shell for Windows 11: a floating bar of glass islands, and one pill that grows into whatever you need.</p>
@@ -131,6 +145,24 @@ Needs Windows 11 on x64. So far it has run on one build of Windows, 26300.
 **Updates** come from inside. When there is a new version, the pill says so; a click shows what is new, and *Update now* brings
 it. Smooth is back within a second or two, with the timer still running. If the new version does not start, the old one takes its place
 again. Nothing is installed without that click, and *Settings → About* has a switch to stop looking.
+
+## Instead of Explorer
+
+Only in this fork. This makes Windows start Smooth instead of Explorer when you sign in, for your user only and without administrator rights.
+Write down the way back first, and try `smooth.exe` with Explorer closed before you do it. You also need a file manager that opens folders in place
+of Explorer, such as [Arke](https://github.com/Koimsurai/Arke), and `smooth-desk.exe` next to `smooth.exe`.
+
+```
+reg add "HKCU\Software\Microsoft\Windows NT\CurrentVersion\Winlogon" /v Shell /t REG_SZ /d "\"C:\path to\smooth.exe\" --shell"
+```
+
+The way back, also from *Run new task* in the Task Manager (Ctrl+Shift+Esc), then sign out and in again:
+
+```
+reg delete "HKCU\Software\Microsoft\Windows NT\CurrentVersion\Winlogon" /v Shell /f
+```
+
+The parts of this have been tested one by one. A complete sign-in has not been seen yet. Start-up tasks of Store apps are not started.
 
 ## What it costs
 
