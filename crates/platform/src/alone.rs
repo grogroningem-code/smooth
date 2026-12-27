@@ -2,9 +2,10 @@
 use crate::taskbar::explorer_bars;
 use crate::util::hwnd;
 use crate::wallpaper::Picture;
-use crate::wins::Lister;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use crate::wins::{foreground, front, Lister};
+use std::cell::Cell;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -18,15 +19,17 @@ pub fn alone() -> bool {
     explorer_bars().is_empty()
 }
 
-/// As of the last press of the Windows key. Every key asks, so it has to be known already.
-static KEYS: AtomicBool = AtomicBool::new(false);
+thread_local! {
+    /// As of the last press of the Windows key. Every key asks, so it has to be known already.
+    pub static KEYS: Cell<bool> = const { Cell::new(false) };
+}
 pub fn look() {
-    KEYS.store(alone(), Relaxed);
+    KEYS.set(alone());
 }
 /// Is Win with this key left to the shell? `hidden`: Windows does not know that Win is down, so it can do none of them.
 /// Without Explorer these do nothing; the others still belong to other parts of Windows.
 pub fn native(v: VIRTUAL_KEY, shift: bool, hidden: bool) -> bool {
-    ours(v, shift, hidden, KEYS.load(Relaxed))
+    ours(v, shift, hidden, KEYS.get())
 }
 fn ours(v: VIRTUAL_KEY, shift: bool, hidden: bool, alone: bool) -> bool {
     if shift {
@@ -41,23 +44,43 @@ pub fn open_files() -> bool {
     unsafe { ShellExecuteW(None, w!("opennewwindow"), w!("shell:::{52205fd8-5dfb-447d-801a-d0b52f2e83e1}"), None, None, SW_SHOWNORMAL).0 as isize > 32 }
 }
 
+/// What was hidden, and which of it was in front.
+struct Hidden {
+    all: Vec<isize>,
+    front: isize,
+}
 /// Hide all windows, or bring back those that were hidden if nothing else has been opened since.
 pub fn toggle_desktop() {
-    static HIDDEN: Mutex<Vec<isize>> = Mutex::new(vec![]);
+    static HIDDEN: Mutex<Hidden> = Mutex::new(Hidden { all: vec![], front: 0 });
+    let mut hidden = HIDDEN.lock().unwrap();
+    let before = foreground();
     let can = |h: isize| unsafe { GetWindowLongW(hwnd(h), GWL_STYLE) } as u32 & WS_MINIMIZEBOX.0 != 0;
     let open: Vec<isize> = Lister::default().list().iter().filter(|w| !w.minimized && can(w.hwnd)).map(|w| w.hwnd).collect();
-    let mut hidden = HIDDEN.lock().unwrap();
-    let away: Vec<isize> = hidden.iter().copied().filter(|h| unsafe { IsIconic(hwnd(*h)) }.as_bool()).collect();
-    let show = |h: isize, how| unsafe {
-        let _ = ShowWindowAsync(hwnd(h), how);
+    let away: Vec<isize> = hidden.all.iter().copied().filter(|h| unsafe { IsIconic(hwnd(*h)) }.as_bool()).collect();
+    // A program that runs as administrator only takes the command of its own menu.
+    let show = |h: isize, how, command: u32| unsafe {
+        if !ShowWindowAsync(hwnd(h), how).as_bool() {
+            let _ = PostMessageW(Some(hwnd(h)), WM_SYSCOMMAND, WPARAM(command as usize), LPARAM(0));
+        }
     };
-    if comes_back(&open, &hidden, &away) {
+    // They do it in their own time. Whoever presses again quickly must not find half of it.
+    let settle = |all: &[isize], small: bool| {
+        let since = Instant::now();
+        while since.elapsed() < Duration::from_millis(300) && all.iter().any(|h| unsafe { IsIconic(hwnd(*h)) }.as_bool() != small) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    if comes_back(&open, &hidden.all, &away) {
         // The one that was in front comes last.
-        away.iter().rev().for_each(|h| show(*h, SW_RESTORE));
-        hidden.clear();
+        away.iter().rev().for_each(|h| show(*h, SW_RESTORE, SC_RESTORE));
+        settle(&away, false);
+        front(if away.contains(&hidden.front) { hidden.front } else { away[0] });
+        hidden.all.clear();
     } else {
-        open.iter().for_each(|h| show(*h, SW_SHOWMINNOACTIVE));
-        *hidden = [open, away].concat();
+        open.iter().for_each(|h| show(*h, SW_SHOWMINNOACTIVE, SC_MINIMIZE));
+        settle(&open, true);
+        hidden.front = before;
+        hidden.all = [open, away].concat();
     }
 }
 /// Some windows do not stay hidden, but open again by themselves. They are no reason to hide everything once more.

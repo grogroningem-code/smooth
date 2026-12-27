@@ -9,8 +9,11 @@ impl App {
         if !self.run.trial {
             taskbar::cover_again();
         }
-        for s in &mut self.screens {
-            s.forget_strip();
+        // Without Explorer the message is our own, for the tray, and the room for the bar is still kept.
+        if !alone::alone() {
+            for s in &mut self.screens {
+                s.forget_strip();
+            }
         }
         self.reserve();
         self.after(Tick::Cover, 1500);

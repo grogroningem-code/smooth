@@ -1,6 +1,6 @@
 //! A second, tiny process that waits for the first one to end. However that happens, the
 //! Windows taskbar comes back.
-use smooth_platform::{taskbar, util};
+use smooth_platform::{alone as explorer, taskbar, util};
 use std::os::windows::process::CommandExt;
 use std::process::Command;
 use std::time::Duration;
@@ -19,6 +19,13 @@ fn spawn(how: &str, pid: u32) {
 }
 pub fn start() {
     spawn("--guard", std::process::id());
+}
+/// The desktop for when there is no Explorer, if it is installed next to this program. It sees to the rest itself.
+pub fn start_desktop() {
+    let exe = std::env::current_exe().map(|e| e.with_file_name("smooth-desk.exe"));
+    if let Some(exe) = exe.ok().filter(|e| e.is_file()) {
+        let _ = Command::new(exe).creation_flags(CREATE_NEW_PROCESS_GROUP.0 | DETACHED_PROCESS.0).spawn();
+    }
 }
 /// The guard is started by a process that ends at once. That way it belongs to nobody, and
 /// "End process tree" in Task Manager does not reach it.
@@ -44,6 +51,10 @@ pub fn watch(pid: u32) {
     // The next copy may be there already. It looks after the taskbar itself.
     if !running() {
         taskbar::restore();
+        // Explorer would do this itself.
+        if explorer::alone() {
+            util::monitors().iter().for_each(|m| explorer::keep_to(taskbar::strip_rect(m, true, m.h)));
+        }
     }
     let second = Duration::from_secs(1);
     std::thread::sleep(second * 2);

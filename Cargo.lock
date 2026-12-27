@@ -136,6 +136,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "smooth-desk"
+version = "0.6.0"
+dependencies = [
+ "smooth-platform",
+ "windows",
+ "windows-core",
+ "winresource",
+]
+
+[[package]]
 name = "smooth-motion"
 version = "0.6.0"
 
