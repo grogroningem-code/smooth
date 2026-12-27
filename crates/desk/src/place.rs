@@ -10,6 +10,61 @@ pub type Places = HashMap<String, Cell>;
 fn file() -> PathBuf {
     util::data_dir().join("desktop.txt")
 }
+/// The places before the icons were sorted.
+fn before() -> PathBuf {
+    util::data_dir().join("desktop-before.txt")
+}
+/// The first line, as long as nothing was moved since the icons were sorted. Then sorting once more is no reason to
+/// forget the order of the user.
+const SORTED: &str = "sorted\n";
+fn before_text() -> String {
+    std::fs::read_to_string(before()).unwrap_or_default()
+}
+pub fn keep() {
+    if !before_text().starts_with(SORTED) {
+        write(before(), SORTED.to_string() + &std::fs::read_to_string(file()).unwrap_or_default());
+    }
+}
+pub fn moved() {
+    if let Some(rest) = before_text().strip_prefix(SORTED) {
+        write(before(), rest.into());
+    }
+}
+pub fn kept() -> bool {
+    before().exists()
+}
+pub fn take_back() -> Option<Places> {
+    let p = parse(&std::fs::read_to_string(before()).ok()?);
+    let _ = std::fs::remove_file(before());
+    Some(p)
+}
+
+/// The places before the style was changed, and the grid they are for. Gone as soon as the user moves something.
+fn own_file() -> PathBuf {
+    util::data_dir().join("desktop-own.txt")
+}
+/// Among the places the size of the grid stands under a name that no file can have, with the size of the screen.
+fn mark((w, h): (i32, i32)) -> String {
+    format!("<{w}x{h}")
+}
+pub fn own(screen: (i32, i32)) -> Option<(Cell, Places)> {
+    let mut p = parse(&std::fs::read_to_string(own_file()).ok()?);
+    Some((p.remove(&mark(screen))?, p))
+}
+pub fn set_own(screen: (i32, i32), grid: Cell, p: &Places) {
+    let mut p = p.clone();
+    p.insert(mark(screen), grid);
+    write(own_file(), lines(&p));
+}
+pub fn forget_own() {
+    let _ = std::fs::remove_file(own_file());
+}
+/// Never half a file, whatever happens.
+pub fn write(to: PathBuf, text: String) {
+    let new = to.with_extension("new");
+    let _ = std::fs::create_dir_all(util::data_dir());
+    let _ = std::fs::write(&new, text).and_then(|_| std::fs::rename(&new, to));
+}
 /// And whether they are Explorer's, whose cells may have another size.
 pub fn load() -> (Places, bool) {
     match std::fs::read_to_string(file()) {
@@ -25,12 +80,12 @@ pub fn spread(p: &mut Places, cols: i32) {
     }
 }
 pub fn save(p: &Places) {
+    write(file(), lines(p));
+}
+fn lines(p: &Places) -> String {
     let mut lines: Vec<String> = p.iter().map(|(n, (c, r))| format!("{c}\t{r}\t{n}\n")).collect();
     lines.sort();
-    let (to, new) = (file(), file().with_extension("new"));
-    let _ = std::fs::create_dir_all(util::data_dir());
-    // Never half a file, whatever happens.
-    let _ = std::fs::write(&new, lines.concat()).and_then(|_| std::fs::rename(&new, to));
+    lines.concat()
 }
 fn parse(s: &str) -> Places {
     let line = |l: &str| {
@@ -93,6 +148,25 @@ pub fn arrange(names: &[String], places: &mut Places, grid: Cell, near: Option<C
     out.into_iter().flatten().collect()
 }
 
+/// Cells for a grid of another size: what was on the right stays on the right, and nobody goes far.
+pub fn refit(cells: &[Cell], old: Cell, new: Cell) -> Vec<Cell> {
+    let want = |c: &Cell| (if c.0 * 2 >= old.0 { c.0 + new.0 - old.0 } else { c.0 }, c.1);
+    let fits = |c: Cell| (0..new.0).contains(&c.0) && (0..new.1).contains(&c.1);
+    let mut order: Vec<usize> = (0..cells.len()).collect();
+    // Those that can stay choose first.
+    order.sort_by_key(|i| (!fits(want(&cells[*i])), cells[*i]));
+    let (mut out, mut taken) = (cells.to_vec(), HashSet::new());
+    for i in order {
+        let w = want(&cells[i]);
+        out[i] = if fits(w) && !taken.contains(&w) { w } else { free(&taken, new, w) };
+        taken.insert(out[i]);
+    }
+    out
+}
+/// One below the other from the top left.
+pub fn in_order(n: usize, grid: Cell) -> Vec<Cell> {
+    all(grid).chain(std::iter::repeat((grid.0 - 1, grid.1 - 1))).take(n).collect()
+}
 /// Move some of the icons. Those in the way go to the next free cell.
 pub fn shift(cells: &[Cell], which: &[usize], by: Cell, grid: Cell) -> Vec<Cell> {
     let mut out = cells.to_vec();
@@ -136,6 +210,17 @@ mod tests {
         assert_eq!(shift(&c, &[0, 1], (0, 5), (3, 2)), [(0, 1), (0, 0), (2, 0)], "not off the screen, nor on top of each other");
     }
 
+    #[test]
+    fn another_size_keeps_the_picture() {
+        let c = [(0, 0), (0, 1), (9, 0), (9, 5)];
+        let small = refit(&c, (10, 6), (8, 4));
+        assert_eq!(small, [(0, 0), (0, 1), (7, 0), (7, 3)], "both sides, and up from below the edge");
+        assert_eq!(refit(&c, (10, 6), (12, 9)), [(0, 0), (0, 1), (11, 0), (11, 5)]);
+        assert_eq!(refit(&c, (10, 6), (10, 6)), c);
+        let two = refit(&[(4, 0), (5, 0)], (10, 1), (9, 1));
+        assert_eq!(two, [(4, 0), (3, 0)], "never two in one cell");
+        assert_eq!(refit(&[(0, 5), (1, 3)], (2, 6), (1, 4)), [(0, 2), (0, 3)], "who can stay does not make room");
+    }
     #[test]
     fn a_finer_grid_keeps_both_sides() {
         let mut p = Places::from([("left".into(), (1, 2)), ("right".into(), (9, 0))]);

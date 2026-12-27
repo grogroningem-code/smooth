@@ -8,11 +8,15 @@ mod icon;
 mod input;
 mod items;
 mod menu;
+mod others;
 mod paint;
+mod panel;
 mod place;
 mod popup;
 mod rename;
+mod row;
 mod shell;
+mod style;
 mod work;
 use desk::{Desk, Screen};
 use items::Item;
@@ -106,7 +110,7 @@ unsafe extern "system" fn proc(win: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESU
             }
             ROWS => {
                 let (menu, what, rows) = *Box::from_raw(l.0 as *mut shell::Rows);
-                popup::fill(menu, what, rows);
+                menu::came(menu, what, rows);
             }
             WM_SETTINGCHANGE if w.0 == SPI_SETDESKWALLPAPER.0 as usize => with(|d| load_pictures(d)),
             WM_SETTINGCHANGE if w.0 == SPI_SETWORKAREA.0 as usize => {
@@ -184,7 +188,7 @@ fn main() -> Result<()> {
         fit(win);
         let _ = ShowWindow(win, SW_SHOWNOACTIVATE);
         let to = util::id(win);
-        items::watch(again.0 as isize, with(|d| d.icon as u32), move |v| send(to, ITEMS, v));
+        items::watch(again.0 as isize, move |v| send(to, ITEMS, v));
         // What came before there was a window to tell.
         if WaitForSingleObject(quit, 0) == WAIT_OBJECT_0 || !alone::alone() {
             DestroyWindow(win)?;

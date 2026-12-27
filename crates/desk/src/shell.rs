@@ -2,7 +2,7 @@
 //! themselves, see `popup`. Except for `object` all of it runs on the thread of `work`.
 use crate::art::Image;
 use crate::items::{self, Pidl};
-use crate::popup::{Act, Row, Sub};
+use crate::row::{Act, Row, Sub};
 use crate::{send, work, ROWS};
 use smooth_platform::util;
 use std::cell::RefCell;
@@ -164,7 +164,7 @@ fn tidy(rows: Vec<Row>) -> Vec<Row> {
 }
 
 /// What our own part of the menu has already.
-const OURS: [&str; 13] = ["open", "openas", "opencontaining", "runas", "cut", "copy", "paste", "delete", "rename", "properties", "display", "personalize", "empty"];
+const OURS: [&str; 15] = ["open", "openas", "opencontaining", "runas", "cut", "copy", "paste", "delete", "rename", "properties", "display", "personalize", "empty", "link", "pastelink"];
 
 thread_local! {
     /// For the menu that is open.
@@ -179,7 +179,8 @@ pub fn begin(win: isize, menu: u32, p: Vec<Arc<Pidl>>) {
         let Ok(new) = Filled::new(win, &p, CMF_NORMAL | CMF_CANRENAME) else {
             return [Sub::New, Sub::More].into_iter().for_each(|s| send(win, ROWS, (menu, s, vec![]) as Rows));
         };
-        let kept = |(verb, _): &(String, Row)| !OURS.iter().any(|o| verb.eq_ignore_ascii_case(o));
+        // But a list of programs to open it with is more than we have.
+        let kept = |(verb, r): &(String, Row)| r.sub() || !OURS.iter().any(|o| verb.eq_ignore_ascii_case(o));
         let mut rows: Vec<Row> = new.read(new.m).into_iter().filter(kept).map(|(_, r)| r).collect();
         if p.is_empty() {
             if let Some(m) = new.new_files() {

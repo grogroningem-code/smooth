@@ -1,9 +1,9 @@
 //! The mouse and the keyboard.
-use crate::desk::{Desk, Grab};
+use crate::desk::{self, Desk, Grab};
 use crate::items::{Item, Pidl};
 use crate::place::Cell;
-use crate::popup::Act;
 use crate::rename::{self, end_rename};
+use crate::row::Act;
 use crate::{drag, menu, shell, with};
 use smooth_platform::util;
 use std::sync::Arc;
@@ -40,9 +40,16 @@ pub fn change<T>(win: HWND, f: impl FnOnce(&mut Desk) -> T) -> T {
                 again(d.cell_rect(d.cells[i]));
             }
         }
+        // Only where it has grown or shrunk: the rest of it stays as it is.
         let now = d.marquee();
         if frame != now {
-            [frame, now].into_iter().flatten().for_each(again);
+            unsafe {
+                let [old, new] = [frame, now].map(|r| CreateRectRgnIndirect(&r.unwrap_or_default()));
+                CombineRgn(Some(old), Some(old), Some(new), RGN_XOR);
+                let _ = InvalidateRgn(win, Some(old), false);
+                let _ = DeleteObject(old.into());
+                let _ = DeleteObject(new.into());
+            }
         }
         out
     })
@@ -158,6 +165,9 @@ fn release(win: HWND, p: POINT) {
     let _ = unsafe { ReleaseCapture() };
 }
 
+fn all(win: HWND) {
+    change(win, |d| d.selected = d.items.iter().map(|i| i.key.clone()).collect());
+}
 fn context(win: HWND, l: LPARAM) {
     let mut at = point(l);
     // From the keyboard: on the chosen icon.
@@ -174,6 +184,17 @@ fn context(win: HWND, l: LPARAM) {
     match menu::show(win, &p, at) {
         Some(Act::Rename) => rename::rename(win),
         Some(Act::Refresh) => refresh(),
+        Some(Act::SelectAll) => all(win),
+        Some(Act::Sort(by)) => {
+            let items = with(|d| d.items.clone());
+            let order = desk::order(&items, by);
+            with(|d| d.sort(&order));
+            redraw(win);
+        }
+        Some(Act::Unsort) => {
+            with(|d| d.unsort());
+            redraw(win);
+        }
         Some(Act::NewFolder) => {
             let name = menu::new_folder();
             with(|d| d.name_next = name.map(Some));
@@ -195,7 +216,7 @@ fn key(win: HWND, k: VIRTUAL_KEY) -> bool {
         VK_F2 => rename::rename(win),
         VK_F5 => refresh(),
         VK_ESCAPE => change(win, |d| d.selected.clear()),
-        VK_A if ctrl => change(win, |d| d.selected = d.items.iter().map(|i| i.key.clone()).collect()),
+        VK_A if ctrl => all(win),
         VK_C if ctrl && some => shell::verb(id, chosen(), "copy"),
         VK_X if ctrl && some => shell::verb(id, chosen(), "cut"),
         VK_V if ctrl => shell::verb(id, vec![], "paste"),

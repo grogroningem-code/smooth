@@ -71,19 +71,42 @@ unsafe fn tint(dc: HDC, r: RECT, rgb: [u8; 3], alpha: u8) {
 }
 
 /// Behind an icon that is chosen or under the pointer.
-fn highlight(a: &mut Art, r: RECT, alpha: f32, round: f32) {
+pub fn highlight(w: i32, h: i32, light: u8, scale: f32) -> Option<Art> {
+    let (alpha, round) = ([0.0, 0.14, 0.26, 0.34][light as usize], 6.0 * scale);
+    let (mut a, r) = (Art::new(w, h).ok()?, RECT { right: w, bottom: h, ..Default::default() });
     a.round(r, round, 0xFFFFFF, alpha);
     a.edge(r, round, 0xFFFFFF, alpha);
+    Some(a)
 }
 
+/// The parts that have to be drawn again. One around them all if they are many.
+unsafe fn parts(win: HWND) -> Vec<RECT> {
+    unsafe {
+        let g = CreateRectRgn(0, 0, 0, 0);
+        GetUpdateRgn(win, g, false);
+        let n = GetRegionData(g, 0, None) as usize;
+        // Rectangles are made of numbers of this size, and so is the head before them.
+        let mut b = vec![0i32; n.div_ceil(4)];
+        GetRegionData(g, n as u32, Some(b.as_mut_ptr() as _));
+        let mut all = RECT::default();
+        GetRgnBox(g, &mut all);
+        let _ = DeleteObject(g.into());
+        let r: Vec<RECT> = b.get(size_of::<RGNDATAHEADER>() / 4..).unwrap_or_default().as_chunks::<4>().0.iter().map(|r| RECT { left: r[0], top: r[1], right: r[2], bottom: r[3] }).collect();
+        if r.len() > 64 {
+            vec![all]
+        } else {
+            r
+        }
+    }
+}
 pub fn paint(d: &Desk) {
     unsafe {
+        let parts = parts(d.win);
         let mut p = PAINTSTRUCT::default();
         let screen = BeginPaint(d.win, &mut p);
-        let r = p.rcPaint;
-        let (w, h) = (r.right - r.left, r.bottom - r.top);
-        if w > 0 && h > 0 {
-            // Put together out of sight, only as large as what has changed.
+        for r in parts {
+            // Put together out of sight.
+            let (w, h) = (r.right - r.left, r.bottom - r.top);
             if let Ok(mut a) = Art::new(w, h) {
                 all(d, &mut a, r);
                 let _ = BitBlt(screen, r.left, r.top, w, h, Some(a.dc()), 0, 0, SRCCOPY);
@@ -121,7 +144,7 @@ unsafe fn all(d: &Desk, a: &mut Art, dirty: RECT) {
                 continue;
             }
             if lights[i] > 0 {
-                highlight(a, moved(cell), [0.0, 0.14, 0.26, 0.34][lights[i] as usize], 6.0 * d.scale);
+                d.light(a, moved(cell), lights[i]);
             }
             d.draw(a, i, moved(cell));
         }

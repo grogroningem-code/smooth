@@ -1,6 +1,7 @@
 //! What is on the desktop, as the shell has it: files of the user and of everybody, and the Recycle Bin and its like.
 use crate::icon::{self, Icon};
 use smooth_platform::util;
+use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
 use std::sync::Arc;
 use windows::core::*;
 use windows::Win32::Foundation::*;
@@ -105,8 +106,10 @@ pub fn list(size: u32) -> Result<Vec<Item>> {
     }
 }
 
+/// Of the icons, in pixels.
+pub static SIZE: AtomicI32 = AtomicI32::new(48);
 /// List everything now, whenever a file comes or goes, and when `again` is set. Sleeps in between.
-pub fn watch(again: isize, size: u32, tell: impl Fn(Vec<Item>) + Send + 'static) {
+pub fn watch(again: isize, tell: impl Fn(Vec<Item>) + Send + 'static) {
     util::thread("items", move || unsafe {
         // The threads of the shell are all of the other kind, on which some icons come out blank.
         CoUninitialize();
@@ -119,7 +122,7 @@ pub fn watch(again: isize, size: u32, tell: impl Fn(Vec<Item>) + Send + 'static)
         }
         loop {
             // An empty desktop because of an error would lose all places.
-            if let Ok(l) = list(size) {
+            if let Ok(l) = list(SIZE.load(Relaxed) as u32) {
                 tell(l);
             }
             let mut wait = INFINITE;

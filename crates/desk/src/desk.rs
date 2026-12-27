@@ -1,9 +1,12 @@
 //! What the desktop knows, and the geometry of it.
 use crate::art::{Art, Label};
-use crate::items::Item;
+use crate::items::{self, Item};
 use crate::place::{self, Cell, Places};
+use crate::row::By;
+use crate::style::Style;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::Ordering::Relaxed;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::HiDpi::*;
@@ -23,9 +26,6 @@ pub enum Grab {
     Frame(POINT, POINT, HashSet<String>),
 }
 
-/// One cell, at 96 dots per inch: the icon and three lines below it.
-const CELL: (i32, i32) = (86, 112);
-
 pub struct Desk {
     pub win: HWND,
     /// Everything below is in the coordinates of the window. This is where that is on the screen.
@@ -37,6 +37,9 @@ pub struct Desk {
     pub font: HFONT,
     pub line: i32,
     pub scale: f32,
+    pub style: Style,
+    /// One cell: the icon, three lines below it and some space.
+    cell: Cell,
     pub items: Vec<Item>,
     pub cells: Vec<Cell>,
     pub places: Places,
@@ -56,6 +59,8 @@ pub struct Desk {
     foreign: bool,
     /// The labels, each drawn when it is first seen.
     pub labels: RefCell<HashMap<usize, Option<Label>>>,
+    /// What shines behind icons, by its strength and size.
+    lights: RefCell<HashMap<(u8, i32, i32), Option<Art>>>,
     /// Wakes the thread that lists the items.
     pub again: HANDLE,
 }
@@ -63,8 +68,42 @@ pub struct Desk {
 pub fn inside(r: &RECT, p: POINT) -> bool {
     unsafe { PtInRect(r, p) }.as_bool()
 }
+/// How high a line of this font is.
+fn line(f: HFONT) -> i32 {
+    unsafe {
+        let dc = GetDC(None);
+        let old = SelectObject(dc, f.into());
+        let mut m = TEXTMETRICW::default();
+        let _ = GetTextMetricsW(dc, &mut m);
+        SelectObject(dc, old);
+        ReleaseDC(None, dc);
+        m.tmHeight
+    }
+}
 fn frame(a: POINT, b: POINT) -> RECT {
     RECT { left: a.x.min(b.x), top: a.y.min(b.y), right: a.x.max(b.x) + 1, bottom: a.y.max(b.y) + 1 }
+}
+
+/// The items sorted, as the shell and the files say.
+pub fn order(items: &[Item], by: By) -> Vec<usize> {
+    let f = items::folder().ok();
+    let one = |i: &Item| {
+        let m = f.as_ref().and_then(|f| items::path(f, i.pidl.0)).and_then(|p| std::fs::metadata(p).ok());
+        let dir = m.as_ref().is_some_and(|m| m.is_dir());
+        let kind = i.key.rsplit_once('.').filter(|_| !dir).map_or(String::new(), |(_, e)| e.to_lowercase());
+        // The largest and the newest first, as Explorer does it.
+        let first = match by {
+            By::Name => (!dir, String::new(), 0),
+            By::Type => (true, kind, 0),
+            By::Size => (true, String::new(), m.filter(|m| m.is_file()).map_or(i64::MAX, |m| -(m.len() as i64))),
+            By::Date => (true, String::new(), m.and_then(|m| m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| -(d.as_secs() as i64))),
+        };
+        (!i.key.starts_with("::"), first, i.name.to_lowercase())
+    };
+    let keys: Vec<_> = items.iter().map(one).collect();
+    let mut order: Vec<usize> = (0..keys.len()).collect();
+    order.sort_by_key(|i| &keys[*i]);
+    order
 }
 
 impl Desk {
@@ -79,6 +118,8 @@ impl Desk {
             font: HFONT::default(),
             line: 15,
             scale: 1.0,
+            style: Style::load(),
+            cell: (86, 112),
             items: vec![],
             cells: vec![],
             places,
@@ -91,6 +132,7 @@ impl Desk {
             name_next: None,
             foreign,
             labels: RefCell::default(),
+            lights: RefCell::default(),
             again,
         }
     }
@@ -106,25 +148,25 @@ impl Desk {
             let _ = GetMonitorInfoW(HMONITOR(main.id as _), &mut i);
             self.area = i.rcWork;
             let _ = OffsetRect(&mut self.area, -o.x, -o.y);
-            self.icon = self.px(48);
+            self.icon = self.px(self.style.icon);
+            items::SIZE.store(self.icon, Relaxed);
             let mut f = LOGFONTW::default();
             let dpi = (main.scale * 96.0) as u32;
             let _ = SystemParametersInfoForDpi(SPI_GETICONTITLELOGFONT.0, size_of::<LOGFONTW>() as u32, Some(&mut f as *mut _ as _), 0, dpi);
             let _ = DeleteObject(self.font.into());
+            let plain = CreateFontIndirectW(&f);
+            self.style.apply(&mut f, main.scale);
             self.font = CreateFontIndirectW(&f);
-            let dc = GetDC(None);
-            let old = SelectObject(dc, self.font.into());
-            let mut m = TEXTMETRICW::default();
-            let _ = GetTextMetricsW(dc, &mut m);
-            SelectObject(dc, old);
-            ReleaseDC(None, dc);
-            self.line = m.tmHeight;
+            self.line = line(self.font);
+            self.cell = (self.px(self.style.icon + self.style.across), self.px(self.style.icon + 57 + self.style.down) + 3 * (self.line - line(plain)));
+            let _ = DeleteObject(plain.into());
             self.labels.borrow_mut().clear();
+            self.lights.borrow_mut().clear();
         }
     }
     pub fn grid(&self) -> Cell {
-        let n = |len: i32, cell: i32| (len / ((cell as f32 * self.scale) as i32).max(1)).max(1);
-        (n(self.area.right - self.area.left, CELL.0), n(self.area.bottom - self.area.top, CELL.1))
+        let n = |len: i32, cell: i32| (len / cell.max(1)).max(1);
+        (n(self.area.right - self.area.left, self.cell.0), n(self.area.bottom - self.area.top, self.cell.1))
     }
     pub fn cell_rect(&self, (c, r): Cell) -> RECT {
         let (cols, rows) = self.grid();
@@ -193,6 +235,12 @@ impl Desk {
         let one = |(i, item): (usize, &Item)| self.selected.contains(&item.key) as u8 * 2 + (self.hover == Some(i) || self.hot == Some(i)) as u8;
         self.items.iter().enumerate().map(one).collect()
     }
+    pub fn light(&self, a: &mut Art, r: RECT, light: u8) {
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        if let Some(l) = self.lights.borrow_mut().entry((light, w, h)).or_insert_with(|| crate::paint::highlight(w, h, light, self.scale)) {
+            l.show(a.dc(), r.left, r.top);
+        }
+    }
     /// The picture and the name of an icon, whose cell begins there.
     pub fn draw(&self, a: &mut Art, i: usize, cell: RECT) {
         let item = &self.items[i];
@@ -228,6 +276,52 @@ impl Desk {
         }
         self.cells = place::arrange(&names, &mut self.places, grid, self.near);
     }
+    /// What is seen now is what counts, also on a smaller screen.
+    fn keep_places(&mut self) {
+        self.places = self.items.iter().map(|i| i.key.clone()).zip(self.cells.iter().copied()).collect();
+        place::save(&self.places);
+    }
+    /// Look different from now on.
+    pub fn set_style(&mut self, s: Style) {
+        let (before, a) = (self.grid(), self.area);
+        let size = (a.right - a.left, a.bottom - a.top);
+        let seen: Vec<(String, Cell)> = self.items.iter().map(|i| i.key.clone()).zip(self.cells.iter().copied()).collect();
+        self.style = s;
+        self.style.save();
+        self.measure();
+        if self.grid() == before || seen.is_empty() {
+            return;
+        }
+        // Going back and forth between sizes brings all icons back to where the user has put them.
+        let (old, own) = place::own(size).unwrap_or_else(|| {
+            let own: Places = seen.iter().cloned().collect();
+            place::set_own(size, before, &own);
+            (before, own)
+        });
+        // Something new since then has only been where it is now.
+        let was: Vec<Cell> = seen.iter().map(|(k, c)| own.get(k).copied().unwrap_or_else(|| place::refit(&[*c], before, old)[0])).collect();
+        self.cells = place::refit(&was, old, self.grid());
+        self.keep_places();
+    }
+    pub fn sort(&mut self, order: &[usize]) {
+        if order.len() != self.items.len() {
+            return;
+        }
+        place::save(&self.places);
+        place::keep();
+        for (i, c) in order.iter().zip(place::in_order(order.len(), self.grid())) {
+            self.cells[*i] = c;
+        }
+        self.keep_places();
+        place::forget_own();
+    }
+    pub fn unsort(&mut self) {
+        let Some(p) = place::take_back() else { return };
+        self.places = p;
+        place::forget_own();
+        self.arrange();
+        place::save(&self.places);
+    }
     /// The answer is the one to be renamed now.
     pub fn set_items(&mut self, items: Vec<Item>) -> Option<String> {
         let before = self.places.clone();
@@ -258,8 +352,8 @@ impl Desk {
             return;
         }
         self.cells = place::shift(&self.cells, &self.chosen(), (b.0 - a.0, b.1 - a.1), self.grid());
-        // What is seen now is what counts, also on a smaller screen.
-        self.places = self.items.iter().map(|i| i.key.clone()).zip(self.cells.iter().copied()).collect();
-        place::save(&self.places);
+        self.keep_places();
+        place::forget_own();
+        place::moved();
     }
 }
